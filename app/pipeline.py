@@ -18,7 +18,7 @@ from app.schemas import (
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_MODELS = [
     m.strip()
-    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").split(",")
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash").split(",")
     if m.strip()
 ]
 
@@ -211,15 +211,20 @@ def run_claim_pipeline(request: AnalyzeRequest) -> AnalyzeResponse:
         f"{grounding_instruction}"
     )
 
-    candidate_models = list(dict.fromkeys([MODEL_NAME, *FALLBACK_MODELS]))
+    # Primärmodell bei kurzzeitigen 503-Spitzen zweimal wiederholen, danach auf 3.5-flash ausweichen
+    attempt_plan = [
+        (MODEL_NAME, 0.8),
+        (MODEL_NAME, 1.8),
+        *[(m, 1.0) for m in FALLBACK_MODELS if m != MODEL_NAME],
+    ]
     client = genai.Client(api_key=api_key)
 
     start_time = time.perf_counter()
     response = None
     active_model = MODEL_NAME
-    last_error = ""
+    attempt_errors: List[str] = []
 
-    for idx, candidate in enumerate(candidate_models):
+    for idx, (candidate, wait_sec) in enumerate(attempt_plan):
         try:
             response = client.models.generate_content(
                 model=candidate,
@@ -234,16 +239,17 @@ def run_claim_pipeline(request: AnalyzeRequest) -> AnalyzeResponse:
             active_model = candidate
             break
         except Exception as exc:
-            last_error = str(exc)
+            err_msg = str(exc)
+            attempt_errors.append(f"{candidate}: {err_msg}")
             is_transient = any(
-                code in last_error for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")
+                code in err_msg for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")
             )
-            if is_transient and idx < len(candidate_models) - 1:
-                time.sleep(0.6)
+            if is_transient and idx < len(attempt_plan) - 1:
+                time.sleep(wait_sec)
                 continue
             raise HTTPException(
                 status_code=502,
-                detail=f"Alle konfigurierten Gemini-Modelle sind aktuell nicht erreichbar ({candidate}): {last_error}",
+                detail=f"Gemini-Anfrage nach {idx + 1} Versuchen fehlgeschlagen ({' | '.join(attempt_errors)})",
             ) from exc
 
     latency_ms = int((time.perf_counter() - start_time) * 1000)
